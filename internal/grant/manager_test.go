@@ -1,0 +1,183 @@
+package grant
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/itskrishna21/revokd/capability"
+	"github.com/itskrishna21/revokd/internal/secret"
+	"github.com/itskrishna21/revokd/internal/store"
+)
+
+// fake is a capability that mints numbered secrets and remembers what it revoked.
+type fake struct {
+	minted    int
+	revoked   map[string]bool
+	revokeErr error
+	expiresIn time.Duration
+}
+
+func (f *fake) Name() string                              { return "fake" }
+func (f *fake) DefaultResource(string) (string, error)    { return "me/app", nil }
+func (f *fake) ShellEnv([]capability.Held, string) string { return "" }
+func (f *fake) Mint(context.Context, string, []string) (capability.Credential, error) {
+	f.minted++
+	return capability.Credential{Secret: fmt.Sprintf("secret-%d", f.minted), ExpiresAt: time.Now().Add(f.expiresIn)}, nil
+}
+func (f *fake) Revoke(_ context.Context, s string) error {
+	if f.revokeErr != nil {
+		return f.revokeErr
+	}
+	f.revoked[s] = true
+	return nil
+}
+
+func setup(t *testing.T, idleTTL time.Duration) (*Manager, *fake, secret.Memory) {
+	t.Helper()
+	t.Setenv("REVOKD_HOME", t.TempDir())
+	if err := store.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	f := &fake{revoked: map[string]bool{}, expiresIn: time.Hour}
+	mirror := secret.Memory{}
+	m := NewManager([]capability.Capability{f}, mirror, nil, idleTTL)
+	if err := m.Touch("test", "s1", "/work/app"); err != nil {
+		t.Fatal(err)
+	}
+	return m, f, mirror
+}
+
+var ctx = context.Background()
+
+func TestRequestInsideAndOutsidePolicy(t *testing.T) {
+	m, f, mirror := setup(t, time.Hour)
+
+	if _, err := m.Request(ctx, "s1", "fake", "me/other", []string{"contents:read"}, "request", ""); err == nil {
+		t.Error("a repo outside the workspace must be denied")
+	}
+	if _, err := m.Request(ctx, "s1", "fake", "me/app", []string{"administration:write"}, "request", ""); err == nil {
+		t.Error("a permission outside the default must be denied")
+	}
+	if _, err := m.Request(ctx, "nope", "fake", "me/app", []string{"contents:read"}, "request", ""); err == nil {
+		t.Error("an unknown session must be denied")
+	}
+	if f.minted != 0 {
+		t.Fatalf("denied requests must not mint, minted %d", f.minted)
+	}
+
+	g, err := m.Request(ctx, "s1", "fake", "me/app", []string{"contents:write"}, "request", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g.Default {
+		t.Error("the workspace repo's grant should be marked default")
+	}
+	if mirror["grant."+g.ID] != "secret-1" {
+		t.Error("the live secret should be mirrored for restart cleanup")
+	}
+	run, _ := store.ReadRun("s1")
+	if len(run["fake"]) != 1 || run["fake"][0].Secret != "secret-1" {
+		t.Errorf("run file should hold the grant, got %+v", run)
+	}
+	if other, _ := store.ReadRun("s2"); len(other) != 0 {
+		t.Errorf("another session must see nothing, got %+v", other)
+	}
+}
+
+func TestRequestReusesAndReplaces(t *testing.T) {
+	m, f, _ := setup(t, time.Hour)
+	first, _ := m.Request(ctx, "s1", "fake", "me/app", []string{"contents:read"}, "request", "")
+
+	same, _ := m.Request(ctx, "s1", "fake", "me/app", []string{"contents:read"}, "request", "")
+	if same.ID != first.ID || f.minted != 1 {
+		t.Errorf("a covered request should reuse the grant: ids %s/%s, minted %d", first.ID, same.ID, f.minted)
+	}
+
+	wider, _ := m.Request(ctx, "s1", "fake", "me/app", []string{"contents:write"}, "request", "")
+	if wider.ID == first.ID || f.minted != 2 {
+		t.Fatal("a wider request should mint a new grant")
+	}
+	if !f.revoked["secret-1"] {
+		t.Error("the narrower grant should be revoked once replaced")
+	}
+	if live := m.List("s1"); len(live) != 1 || live[0].ID != wider.ID {
+		t.Errorf("only the wider grant should remain, got %+v", live)
+	}
+}
+
+func TestReleaseAndRevokeFailure(t *testing.T) {
+	m, f, mirror := setup(t, time.Hour)
+	m.Request(ctx, "s1", "fake", "me/app", []string{"contents:read"}, "request", "")
+
+	f.revokeErr = errors.New("provider down")
+	if n, err := m.Release(ctx, "s1", "", "released"); err == nil || n != 0 {
+		t.Errorf("a failed revoke must be reported, got n=%d err=%v", n, err)
+	}
+	if len(m.List("")) != 1 || len(mirror) != 1 {
+		t.Error("a grant that could not be revoked must stay tracked")
+	}
+
+	f.revokeErr = nil
+	if n, err := m.Release(ctx, "s1", "", "released"); err != nil || n != 1 {
+		t.Fatalf("release: n=%d err=%v", n, err)
+	}
+	if !f.revoked["secret-1"] || len(m.List("")) != 0 || len(mirror) != 0 {
+		t.Error("release should revoke at the provider and forget the grant")
+	}
+	if run, _ := store.ReadRun("s1"); len(run) != 0 {
+		t.Errorf("the run file should be gone, got %+v", run)
+	}
+	if _, err := m.Release(ctx, "", "missing", "manual"); err == nil {
+		t.Error("revoking an unknown grant id should say so")
+	}
+}
+
+func TestReapEndsIdleAndExpired(t *testing.T) {
+	m, f, _ := setup(t, time.Minute)
+	g, _ := m.Request(ctx, "s1", "fake", "me/app", []string{"contents:read"}, "request", "")
+
+	m.Reap(ctx)
+	if len(m.List("")) != 1 {
+		t.Fatal("a fresh grant must survive the reaper")
+	}
+
+	m.grants[g.ID].LastUsed = time.Now().Add(-2 * time.Minute)
+	m.Reap(ctx)
+	if len(m.List("")) != 0 || !f.revoked["secret-1"] {
+		t.Error("an idle grant should be revoked")
+	}
+
+	m.Touch("test", "s2", "/work/app")
+	g2, _ := m.Request(ctx, "s2", "fake", "me/app", []string{"contents:read"}, "request", "")
+	m.grants[g2.ID].ProviderExp = time.Now().Add(-time.Second)
+	m.Reap(ctx)
+	if len(m.List("")) != 0 {
+		t.Error("a grant past the provider's expiry should be dropped")
+	}
+	if f.revoked["secret-2"] {
+		t.Error("an already expired grant needs no revoke call")
+	}
+}
+
+func TestRecoverRevokesLeftovers(t *testing.T) {
+	m, f, mirror := setup(t, time.Hour)
+	m.Request(ctx, "s1", "fake", "me/app", []string{"contents:read"}, "request", "")
+
+	// A new daemon starts with the same files and Keychain but no memory.
+	restarted := NewManager([]capability.Capability{f}, mirror, nil, time.Hour)
+	if err := restarted.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !f.revoked["secret-1"] {
+		t.Error("the leftover grant should be revoked at startup")
+	}
+	if len(restarted.List("")) != 0 || len(mirror) != 0 {
+		t.Error("nothing should remain after recovery")
+	}
+	if run, _ := store.ReadRun("s1"); len(run) != 0 {
+		t.Errorf("stale run files should be cleared, got %+v", run)
+	}
+}

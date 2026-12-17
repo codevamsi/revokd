@@ -1,0 +1,297 @@
+// Package grant tracks sessions and the credentials issued to them, and ends
+// those credentials when they are released, idle, expired, or left over.
+package grant
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/itskrishna21/revokd/capability"
+	"github.com/itskrishna21/revokd/internal/audit"
+	"github.com/itskrishna21/revokd/internal/policy"
+	"github.com/itskrishna21/revokd/internal/secret"
+	"github.com/itskrishna21/revokd/internal/store"
+)
+
+type Session struct {
+	ID        string    `json:"id"`
+	Harness   string    `json:"harness"`
+	Workspace string    `json:"workspace"`
+	FirstSeen time.Time `json:"first_seen"`
+	LastSeen  time.Time `json:"last_seen"`
+}
+
+// Grant is the metadata of one live credential. The secret is held separately.
+type Grant struct {
+	ID          string    `json:"id"`
+	SessionID   string    `json:"session_id"`
+	Capability  string    `json:"capability"`
+	Resource    string    `json:"resource"`
+	Access      []string  `json:"access"`
+	Origin      string    `json:"origin"`
+	Default     bool      `json:"default"`
+	CreatedAt   time.Time `json:"created_at"`
+	LastUsed    time.Time `json:"last_used"`
+	ProviderExp time.Time `json:"provider_exp"`
+}
+
+type Manager struct {
+	caps    map[string]capability.Capability
+	mirror  secret.Store // copy of live secrets, so a restarted daemon can revoke leftovers
+	log     *audit.Log
+	idleTTL time.Duration
+
+	mu       sync.Mutex
+	sessions map[string]*Session
+	grants   map[string]*Grant // live grants only
+	secrets  map[string]string
+}
+
+func NewManager(caps []capability.Capability, mirror secret.Store, log *audit.Log, idleTTL time.Duration) *Manager {
+	m := &Manager{
+		caps:     map[string]capability.Capability{},
+		mirror:   mirror,
+		log:      log,
+		idleTTL:  idleTTL,
+		sessions: map[string]*Session{},
+		grants:   map[string]*Grant{},
+		secrets:  map[string]string{},
+	}
+	for _, c := range caps {
+		m.caps[c.Name()] = c
+	}
+	return m
+}
+
+func mirrorAccount(grantID string) string { return "grant." + grantID }
+
+// Touch registers a session or refreshes it. The workspace comes from the harness,
+// never from the agent.
+func (m *Manager) Touch(harness, sessionID, workspace string) error {
+	if err := store.ValidSession(sessionID); err != nil {
+		return err
+	}
+	if !filepath.IsAbs(workspace) {
+		return fmt.Errorf("workspace %q must be an absolute path", workspace)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	s, ok := m.sessions[sessionID]
+	if !ok {
+		s = &Session{ID: sessionID, Harness: harness, FirstSeen: now}
+		m.sessions[sessionID] = s
+		m.log.Write(audit.Event{Kind: "session.new", SessionID: sessionID, Detail: harness + " " + workspace})
+	}
+	s.Workspace = workspace
+	s.LastSeen = now
+	return nil
+}
+
+// Request grants access if policy allows it, reusing a live grant that already covers it.
+func (m *Manager) Request(ctx context.Context, sessionID, capName, resource string, access []string, origin, reason string) (Grant, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	session, ok := m.sessions[sessionID]
+	if !ok {
+		return Grant{}, fmt.Errorf("unknown session %q", sessionID)
+	}
+	c, ok := m.caps[capName]
+	if !ok {
+		return Grant{}, fmt.Errorf("unknown capability %q", capName)
+	}
+	// A workspace without a usable default simply has no default; policy then denies.
+	workspaceResource, _ := c.DefaultResource(session.Workspace)
+	if err := policy.Check(workspaceResource, resource, access); err != nil {
+		m.log.Write(audit.Event{Kind: "grant.denied", SessionID: sessionID, Capability: capName,
+			Resource: resource, Access: access, Detail: err.Error()})
+		return Grant{}, err
+	}
+
+	var old *Grant
+	for _, g := range m.grants {
+		if g.SessionID == sessionID && g.Capability == capName && strings.EqualFold(g.Resource, resource) {
+			if policy.Covers(g.Access, access) {
+				g.LastUsed = time.Now()
+				return *g, m.persist()
+			}
+			old = g
+		}
+	}
+
+	cred, err := c.Mint(ctx, resource, access)
+	if err != nil {
+		return Grant{}, err
+	}
+	now := time.Now()
+	g := &Grant{
+		ID: newID(), SessionID: sessionID, Capability: capName, Resource: resource, Access: access,
+		Origin: origin, Default: strings.EqualFold(resource, workspaceResource),
+		CreatedAt: now, LastUsed: now, ProviderExp: cred.ExpiresAt,
+	}
+	// The mirror goes first: a secret we could not record is one we could not revoke later.
+	if err := m.mirror.Set(mirrorAccount(g.ID), cred.Secret); err != nil {
+		revokeErr := c.Revoke(ctx, cred.Secret)
+		return Grant{}, errors.Join(fmt.Errorf("could not record the new grant: %w", err), revokeErr)
+	}
+	m.grants[g.ID] = g
+	m.secrets[g.ID] = cred.Secret
+	m.log.Write(audit.Event{Kind: "grant.minted", SessionID: sessionID, GrantID: g.ID, Capability: capName,
+		Resource: resource, Access: access, Detail: origin + ": " + reason})
+	if old != nil {
+		// The wider grant replaces the narrower one. If this fails the reaper retries.
+		_ = m.end(ctx, old, "replaced", true)
+	}
+	return *g, errors.Join(m.persist(), m.writeRun(sessionID))
+}
+
+// Release revokes live grants. An empty sessionID means every session; an empty
+// grantID means every grant in scope. It returns how many were ended.
+func (m *Manager) Release(ctx context.Context, sessionID, grantID, reason string) (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var errs []error
+	ended := 0
+	for _, g := range m.sorted() {
+		if (sessionID != "" && g.SessionID != sessionID) || (grantID != "" && g.ID != grantID) {
+			continue
+		}
+		if err := m.end(ctx, g, reason, true); err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		ended++
+	}
+	if grantID != "" && ended == 0 && len(errs) == 0 {
+		return 0, fmt.Errorf("no live grant %q", grantID)
+	}
+	return ended, errors.Join(errs...)
+}
+
+// List returns live grants, oldest first. An empty sessionID lists every session.
+func (m *Manager) List(sessionID string) []Grant {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []Grant{}
+	for _, g := range m.sorted() {
+		if sessionID == "" || g.SessionID == sessionID {
+			out = append(out, *g)
+		}
+	}
+	return out
+}
+
+// Counts reports how many sessions and live grants exist.
+func (m *Manager) Counts() (sessions, grants int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.sessions), len(m.grants)
+}
+
+// Reap ends grants that have sat idle past the timeout or that the provider has expired.
+func (m *Manager) Reap(ctx context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now()
+	for _, g := range m.sorted() {
+		switch {
+		case !g.ProviderExp.IsZero() && now.After(g.ProviderExp):
+			_ = m.end(ctx, g, "expired", false)
+		case now.Sub(g.LastUsed) > m.idleTTL:
+			_ = m.end(ctx, g, "idle", true)
+		}
+	}
+}
+
+// Recover runs once at startup. Grants a previous daemon left behind are revoked;
+// any that cannot be revoked now stay tracked so the reaper retries them.
+func (m *Manager) Recover(ctx context.Context) error {
+	var left []Grant
+	if err := store.ReadState(&left); err != nil {
+		return err
+	}
+	if err := store.ClearRuns(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	for i := range left {
+		g := left[i]
+		secretValue, err := m.mirror.Get(mirrorAccount(g.ID))
+		if err != nil {
+			continue // nothing to revoke it with; the provider's own expiry ends it
+		}
+		m.grants[g.ID] = &g
+		m.secrets[g.ID] = secretValue
+	}
+	m.mu.Unlock()
+	_, err := m.Release(ctx, "", "", "restart")
+	return err
+}
+
+// end revokes one grant and forgets it. Callers hold the lock.
+func (m *Manager) end(ctx context.Context, g *Grant, reason string, callProvider bool) error {
+	if callProvider {
+		if err := m.caps[g.Capability].Revoke(ctx, m.secrets[g.ID]); err != nil {
+			m.log.Write(audit.Event{Kind: "grant.revoke_failed", SessionID: g.SessionID, GrantID: g.ID,
+				Capability: g.Capability, Resource: g.Resource, Detail: reason + ": " + err.Error()})
+			return err
+		}
+	}
+	delete(m.grants, g.ID)
+	delete(m.secrets, g.ID)
+	kind := "grant.revoked"
+	if reason == "expired" {
+		kind = "grant.expired"
+	}
+	m.log.Write(audit.Event{Kind: kind, SessionID: g.SessionID, GrantID: g.ID, Capability: g.Capability,
+		Resource: g.Resource, Access: g.Access, Detail: reason})
+	return errors.Join(m.mirror.Delete(mirrorAccount(g.ID)), m.persist(), m.writeRun(g.SessionID))
+}
+
+func (m *Manager) sorted() []*Grant {
+	out := make([]*Grant, 0, len(m.grants))
+	for _, g := range m.grants {
+		out = append(out, g)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
+func (m *Manager) persist() error {
+	live := []Grant{}
+	for _, g := range m.sorted() {
+		live = append(live, *g)
+	}
+	return store.WriteState(live)
+}
+
+// writeRun rewrites what the session's shell may use. Newest grants come first so a
+// replacement wins over the grant it replaces.
+func (m *Manager) writeRun(sessionID string) error {
+	run := store.Run{}
+	live := m.sorted()
+	for i := len(live) - 1; i >= 0; i-- {
+		g := live[i]
+		if g.SessionID == sessionID {
+			run[g.Capability] = append(run[g.Capability], capability.Held{
+				Resource: g.Resource, Access: g.Access, Secret: m.secrets[g.ID], Default: g.Default,
+			})
+		}
+	}
+	return store.WriteRun(sessionID, run)
+}
+
+func newID() string {
+	b := make([]byte, 8)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
