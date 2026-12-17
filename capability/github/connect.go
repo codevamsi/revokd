@@ -14,7 +14,7 @@ import (
 	"os/exec"
 	"time"
 
-	"github.com/almostkrishna/revokd/internal/secret"
+	"github.com/codevamsi/revokd/internal/secret"
 )
 
 // ErrAlreadyConnected is returned when GitHub was connected before.

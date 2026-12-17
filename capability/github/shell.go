@@ -8,7 +8,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"github.com/almostkrishna/revokd/capability"
+	"github.com/codevamsi/revokd/capability"
 )
 
 // noGrant stands in for GH_TOKEN when the session holds nothing, so gh fails

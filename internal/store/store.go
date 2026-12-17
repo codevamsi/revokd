@@ -11,7 +11,7 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/almostkrishna/revokd/capability"
+	"github.com/codevamsi/revokd/capability"
 )
 
 // Dir is the root of revokd's files. REVOKD_HOME overrides it, which tests use.

@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/almostkrishna/revokd/capability"
-	"github.com/almostkrishna/revokd/internal/secret"
-	"github.com/almostkrishna/revokd/internal/store"
+	"github.com/codevamsi/revokd/capability"
+	"github.com/codevamsi/revokd/internal/secret"
+	"github.com/codevamsi/revokd/internal/store"
 )
 
 // fake is a capability that mints numbered secrets and remembers what it revoked.

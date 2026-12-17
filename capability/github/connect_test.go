@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/almostkrishna/revokd/internal/secret"
+	"github.com/codevamsi/revokd/internal/secret"
 )
 
 func TestConnectSavesTheRefreshToken(t *testing.T) {

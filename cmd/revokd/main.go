@@ -12,16 +12,16 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/almostkrishna/revokd/capability"
-	"github.com/almostkrishna/revokd/capability/github"
-	"github.com/almostkrishna/revokd/harness/cursor"
-	"github.com/almostkrishna/revokd/internal/audit"
-	"github.com/almostkrishna/revokd/internal/daemon"
-	"github.com/almostkrishna/revokd/internal/grant"
-	"github.com/almostkrishna/revokd/internal/policy"
-	"github.com/almostkrishna/revokd/internal/secret"
-	"github.com/almostkrishna/revokd/internal/service"
-	"github.com/almostkrishna/revokd/internal/store"
+	"github.com/codevamsi/revokd/capability"
+	"github.com/codevamsi/revokd/capability/github"
+	"github.com/codevamsi/revokd/harness/cursor"
+	"github.com/codevamsi/revokd/internal/audit"
+	"github.com/codevamsi/revokd/internal/daemon"
+	"github.com/codevamsi/revokd/internal/grant"
+	"github.com/codevamsi/revokd/internal/policy"
+	"github.com/codevamsi/revokd/internal/secret"
+	"github.com/codevamsi/revokd/internal/service"
+	"github.com/codevamsi/revokd/internal/store"
 )
 
 const usage = `revokd gives an agent session narrow, short-lived credentials.

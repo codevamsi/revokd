@@ -14,11 +14,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/almostkrishna/revokd/capability"
-	"github.com/almostkrishna/revokd/internal/audit"
-	"github.com/almostkrishna/revokd/internal/policy"
-	"github.com/almostkrishna/revokd/internal/secret"
-	"github.com/almostkrishna/revokd/internal/store"
+	"github.com/codevamsi/revokd/capability"
+	"github.com/codevamsi/revokd/internal/audit"
+	"github.com/codevamsi/revokd/internal/policy"
+	"github.com/codevamsi/revokd/internal/secret"
+	"github.com/codevamsi/revokd/internal/store"
 )
 
 type Session struct {

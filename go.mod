@@ -1,3 +1,3 @@
-module github.com/almostkrishna/revokd
+module github.com/codevamsi/revokd
 
 go 1.27

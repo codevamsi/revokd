@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/almostkrishna/revokd/capability"
+	"github.com/codevamsi/revokd/capability"
 )
 
 func TestTriggered(t *testing.T) {

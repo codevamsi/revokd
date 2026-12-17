@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/almostkrishna/revokd/internal/store"
+	"github.com/codevamsi/revokd/internal/store"
 )
 
 // Call sends one request to the running daemon and decodes its answer into out.
