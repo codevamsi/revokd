@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"time"
 
 	"github.com/itskrishna21/revokd/capability"
 )
@@ -52,15 +53,33 @@ type Run map[string][]capability.Held
 
 func runPath(session string) string { return filepath.Join(runDir(), session+".json") }
 
+// RunFreshFor is how recently the daemon must have rewritten a run file for the
+// shell side to trust it. A daemon that crashed cannot revoke what it minted, so a
+// file older than this is ignored and the session falls back to the shadow.
+const RunFreshFor = 90 * time.Second
+
 // ReadRun returns an empty Run when the session has no file.
 func ReadRun(session string) (Run, error) {
+	return readRun(session, true)
+}
+
+// readRun ignores a file the daemon has not rewritten within RunFreshFor when
+// fresh is set.
+func readRun(session string, fresh bool) (Run, error) {
 	if err := ValidSession(session); err != nil {
 		return nil, err
 	}
-	data, err := os.ReadFile(runPath(session))
+	info, err := os.Stat(runPath(session))
 	if errors.Is(err, os.ErrNotExist) {
 		return Run{}, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	if fresh && time.Since(info.ModTime()) > RunFreshFor {
+		return Run{}, nil
+	}
+	data, err := os.ReadFile(runPath(session))
 	if err != nil {
 		return nil, err
 	}
@@ -80,7 +99,11 @@ func WriteRun(session string, run Run) error {
 		}
 		return err
 	}
-	return writeJSON(runPath(session), run)
+	if err := writeJSON(runPath(session), run); err != nil {
+		return err
+	}
+	// The content may be unchanged, and rename keeps the old mtime in that case.
+	return os.Chtimes(runPath(session), time.Now(), time.Now())
 }
 
 // ClearRuns removes every run file. Used when the daemon starts.

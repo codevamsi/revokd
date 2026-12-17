@@ -17,6 +17,13 @@ import (
 
 const reapEvery = 30 * time.Second
 
+type PrepareRequest struct {
+	Harness   string `json:"harness"`
+	SessionID string `json:"session_id"`
+	Workspace string `json:"workspace"`
+	Command   string `json:"command"`
+}
+
 type TouchRequest struct {
 	Harness   string `json:"harness"`
 	SessionID string `json:"session_id"`
@@ -81,6 +88,10 @@ func Serve(ctx context.Context, m *grant.Manager, capabilities []string, idleTTL
 	}
 
 	mux := http.NewServeMux()
+	handle(mux, "/v1/prepare", func(ctx context.Context, r PrepareRequest) (any, error) {
+		m.Prepare(ctx, r.Harness, r.SessionID, r.Workspace, r.Command)
+		return struct{}{}, nil
+	})
 	handle(mux, "/v1/session.touch", func(_ context.Context, r TouchRequest) (any, error) {
 		return struct{}{}, m.Touch(r.Harness, r.SessionID, r.Workspace)
 	})

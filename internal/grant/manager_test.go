@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,6 +25,8 @@ type fake struct {
 
 func (f *fake) Name() string                              { return "fake" }
 func (f *fake) DefaultResource(string) (string, error)    { return "me/app", nil }
+func (f *fake) DefaultAccess() []string                   { return []string{"contents:write"} }
+func (f *fake) Triggered(command string) bool             { return strings.Contains(command, "git") }
 func (f *fake) ShellEnv([]capability.Held, string) string { return "" }
 func (f *fake) Mint(context.Context, string, []string) (capability.Credential, error) {
 	f.minted++
@@ -51,6 +56,39 @@ func setup(t *testing.T, idleTTL time.Duration) (*Manager, *fake, secret.Memory)
 }
 
 var ctx = context.Background()
+
+func TestPrepareGrantsOnlyForTriggeredCommands(t *testing.T) {
+	m, f, _ := setup(t, time.Hour)
+
+	m.Prepare(ctx, "test", "s1", "/work/app", "echo hello")
+	if f.minted != 0 || len(m.List("")) != 0 {
+		t.Fatal("a command that uses nothing should mint nothing")
+	}
+
+	m.Prepare(ctx, "test", "s1", "/work/app", "git push origin main")
+	live := m.List("")
+	if len(live) != 1 || !live[0].Default || live[0].Origin != "auto" || f.minted != 1 {
+		t.Fatalf("a git command should mint the default grant, got %+v (minted %d)", live, f.minted)
+	}
+
+	m.Prepare(ctx, "test", "s1", "/work/app", "git status")
+	if f.minted != 1 {
+		t.Error("a second command should reuse the live grant")
+	}
+
+	first, _ := os.Stat(filepath.Join(os.Getenv("REVOKD_HOME"), "run", "s1.json"))
+	time.Sleep(20 * time.Millisecond)
+	m.Prepare(ctx, "test", "s1", "/work/app", "git status")
+	second, _ := os.Stat(filepath.Join(os.Getenv("REVOKD_HOME"), "run", "s1.json"))
+	if !second.ModTime().After(first.ModTime()) {
+		t.Error("prepare should refresh the run file even when the grant is reused")
+	}
+
+	m.Prepare(ctx, "test", "nope", "relative/path", "git push")
+	if f.minted != 1 {
+		t.Error("a session that cannot be registered should not mint")
+	}
+}
 
 func TestRequestInsideAndOutsidePolicy(t *testing.T) {
 	m, f, mirror := setup(t, time.Hour)

@@ -27,6 +27,10 @@ type Capability interface {
 	// DefaultResource says what "@workspace" means for this service, for example the
 	// repository behind the workspace's origin remote.
 	DefaultResource(workspace string) (string, error)
+	// DefaultAccess is what an automatic grant for the workspace resource carries.
+	DefaultAccess() []string
+	// Triggered reports whether a shell command is about to need this service.
+	Triggered(command string) bool
 	Mint(ctx context.Context, resource string, access []string) (Credential, error)
 	Revoke(ctx context.Context, secret string) error
 	// ShellEnv returns shell text that hides the user's own login and presents the held

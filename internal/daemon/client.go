@@ -14,9 +14,11 @@ import (
 )
 
 // Call sends one request to the running daemon and decodes its answer into out.
-func Call(path string, req, out any) error {
+// limit bounds how long it may take, which the hook uses so a slow daemon cannot
+// stall the agent's command.
+func Call(path string, req, out any, limit time.Duration) error {
 	client := &http.Client{
-		Timeout: 60 * time.Second,
+		Timeout: limit,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, "unix", store.SocketPath())

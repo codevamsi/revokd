@@ -2,12 +2,39 @@ package github
 
 import (
 	"bytes"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/itskrishna21/revokd/capability"
 )
+
+func TestTriggered(t *testing.T) {
+	g := New(nil)
+	yes := []string{
+		"git push",
+		"git",
+		"gh pr create",
+		"cd /tmp && git status",
+		"echo $(git rev-parse HEAD)",
+		"env FOO=1 git push",
+		"git-credential-manager",
+	}
+	no := []string{"echo hello", "digit", "github", "echo ghee", "cat digits.txt", "echo $GIT_DIR"}
+	for _, c := range yes {
+		if !g.Triggered(c) {
+			t.Errorf("should trigger: %q", c)
+		}
+	}
+	for _, c := range no {
+		if g.Triggered(c) {
+			t.Errorf("should not trigger: %q", c)
+		}
+	}
+}
 
 func TestParseRemote(t *testing.T) {
 	cases := map[string]string{
@@ -70,20 +97,82 @@ func TestGitCredential(t *testing.T) {
 
 // The shell keeps its env between commands and the snippet is evaluated before each one,
 // so evaluating it twice must leave the same git config as evaluating it once.
+func TestMain(m *testing.M) {
+	// The shell snippet shells out to revokd. The compiled test binary stands in
+	// for it, answering only the git-shadow subcommand.
+	if len(os.Args) > 2 && os.Args[1] == "git-shadow" {
+		path, err := GitShadow(os.Args[2])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(path)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+func TestGitShadowStripsCredentialHelpers(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("GIT_CONFIG_GLOBAL", filepath.Join(dir, ".gitconfig"))
+	os.WriteFile(os.Getenv("GIT_CONFIG_GLOBAL"), []byte(strings.Join([]string{
+		"[user]",
+		"\tname = Pat",
+		"[credential]",
+		"\thelper =",
+		"\thelper = !/usr/bin/gh auth git-credential",
+		"[credential \"https://github.com\"]",
+		"\thelper = osxkeychain",
+		"[core]",
+		"\tquotePath = false",
+		"",
+	}, "\n")), 0o600)
+
+	copy, err := GitShadow("global")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(copy)
+	out, _ := exec.Command("git", "config", "--file", copy, "--list").Output()
+	text := string(out)
+	if strings.Contains(text, "helper") {
+		t.Errorf("the copy still has a credential helper:\n%s", text)
+	}
+	for _, want := range []string{"user.name=Pat", "core.quotepath=false"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("the copy lost %q:\n%s", want, text)
+		}
+	}
+
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	if missing, err := GitShadow("system"); err != nil || missing != os.DevNull {
+		t.Errorf("an absent config should shadow to /dev/null, got %q (%v)", missing, err)
+	}
+}
+
 func TestShellEnvIsIdempotentAndShadows(t *testing.T) {
 	g := New(nil)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
 	snippet := g.ShellEnv([]capability.Held{
 		{Resource: "me/lib", Secret: "token-lib"},
 		{Resource: "me/app", Secret: "token-app", Default: true},
-	}, "/opt/revokd bin/revokd")
+	}, self)
 
+	// A system config with its own helper stands in for what a user machine has
+	// installed. The snippet has to leave exactly one helper: revokd's.
 	script := `export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotePath GIT_CONFIG_VALUE_0=false
+export GIT_CONFIG_SYSTEM="$SYS" GIT_CONFIG_GLOBAL=/dev/null
+printf '[credential]\n\thelper = osxkeychain\n' > "$SYS"
 eval "$SNIPPET"; eval "$SNIPPET"
-echo "count=$GIT_CONFIG_COUNT"
+echo "count=$GIT_CONFIG_COUNT base=$REVOKD_GIT_BASE"
 echo "token=$GH_TOKEN"
 echo "existing=$(git config --get core.quotePath)"
-echo "helpers=$(git config --get-all credential.https://github.com.helper | tr '\n' '|')"
-echo "usepath=$(git config --get credential.https://github.com.useHttpPath)"
+echo "helpers=$(git config --get-all credential.helper | tr '\n' '|')"
+echo "usepath=$(git config --get credential.useHttpPath)"
 echo "rewrite=$(git config --get-all url.https://github.com/.insteadOf | tr '\n' '|')"`
 	for _, shell := range []string{"sh", "zsh", "bash"} {
 		if _, err := exec.LookPath(shell); err != nil {
@@ -91,16 +180,17 @@ echo "rewrite=$(git config --get-all url.https://github.com/.insteadOf | tr '\n'
 		}
 		cmd := exec.Command(shell, "-c", script)
 		cmd.Dir = t.TempDir()
-		cmd.Env = []string{"SNIPPET=" + snippet, "PATH=/usr/bin:/bin:/opt/homebrew/bin", "HOME=" + t.TempDir()}
+		cmd.Env = []string{"SNIPPET=" + snippet, "SYS=" + filepath.Join(t.TempDir(), "system.gitconfig"),
+			"PATH=/opt/homebrew/bin:/usr/bin:/bin", "HOME=" + t.TempDir()}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("%s: %v\n%s", shell, err, out)
 		}
 		for _, want := range []string{
-			"count=7",
+			"count=5",
 			"token=token-app",
 			"existing=false",
-			"helpers=|!'/opt/revokd bin/revokd' git-credential|",
+			"helpers=!'" + self + "' git-credential",
 			"usepath=true",
 			"rewrite=git@github.com:|ssh://git@github.com/|",
 		} {
@@ -110,7 +200,7 @@ echo "rewrite=$(git config --get-all url.https://github.com/.insteadOf | tr '\n'
 		}
 	}
 
-	if shadow := g.ShellEnv(nil, "/x/revokd"); !strings.Contains(shadow, "GH_TOKEN='"+noGrant+"'") {
+	if shadow := g.ShellEnv(nil, self); !strings.Contains(shadow, "GH_TOKEN='"+noGrant+"'") {
 		t.Errorf("with no grants gh must get the placeholder, got:\n%s", shadow)
 	}
 }

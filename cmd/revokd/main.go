@@ -14,6 +14,7 @@ import (
 
 	"github.com/itskrishna21/revokd/capability"
 	"github.com/itskrishna21/revokd/capability/github"
+	"github.com/itskrishna21/revokd/harness/cursor"
 	"github.com/itskrishna21/revokd/internal/audit"
 	"github.com/itskrishna21/revokd/internal/daemon"
 	"github.com/itskrishna21/revokd/internal/grant"
@@ -33,9 +34,10 @@ For the agent, inside a session:
   revokd request <capability> <resource> --access name:level[,name:level] [--reason text]
   revokd release [grant-id]          end this session's grants
 
-Plumbing:
-  revokd env --session <id>          print the shell env for a session
-  revokd git-credential <operation>  git credential helper
+Plumbing, called by hooks:
+  revokd hook cursor <event>        answer one Cursor hook event
+  revokd env --session <id>         print the shell env for a session
+  revokd git-credential <operation> git credential helper
 `
 
 var keychain = secret.Keychain{Service: "revokd"}
@@ -57,8 +59,10 @@ func main() {
 		"revoke":         revoke,
 		"request":        request,
 		"release":        release,
+		"hook":           hook,
 		"env":            env,
 		"git-credential": gitCredential,
+		"git-shadow":     gitShadow,
 	}
 	run, ok := commands[os.Args[1]]
 	if !ok {
@@ -93,7 +97,7 @@ func runDaemon(args []string) error {
 
 func status([]string) error {
 	var s daemon.Status
-	if err := daemon.Call("/v1/status", struct{}{}, &s); err != nil {
+	if err := daemon.Call("/v1/status", struct{}{}, &s, time.Minute); err != nil {
 		return err
 	}
 	fmt.Printf("running, pid %d\ncapabilities: %s\nsessions: %d\nlive grants: %d\nidle timeout: %s\n",
@@ -129,7 +133,7 @@ func request(args []string) error {
 	err = daemon.Call("/v1/grant.request", daemon.GrantRequest{
 		SessionID: id, Capability: args[0], Resource: args[1],
 		Access: strings.Split(*access, ","), Reason: *reason,
-	}, &g)
+	}, &g, time.Minute)
 	if err != nil {
 		return err
 	}
@@ -147,7 +151,7 @@ func release(args []string) error {
 		req.GrantID = args[0]
 	}
 	var out daemon.ReleaseResponse
-	if err := daemon.Call("/v1/grant.release", req, &out); err != nil {
+	if err := daemon.Call("/v1/grant.release", req, &out, time.Minute); err != nil {
 		return err
 	}
 	fmt.Printf("revoked %d grant(s)\n", out.Revoked)
@@ -163,7 +167,7 @@ func revoke(args []string) error {
 		req.GrantID = args[0]
 	}
 	var out daemon.ReleaseResponse
-	if err := daemon.Call("/v1/grant.release", req, &out); err != nil {
+	if err := daemon.Call("/v1/grant.release", req, &out, time.Minute); err != nil {
 		return err
 	}
 	fmt.Printf("revoked %d grant(s)\n", out.Revoked)
@@ -180,7 +184,7 @@ func grants(args []string) error {
 		req.SessionID = id
 	}
 	var out daemon.ListResponse
-	if err := daemon.Call("/v1/grant.list", req, &out); err != nil {
+	if err := daemon.Call("/v1/grant.list", req, &out, time.Minute); err != nil {
 		return err
 	}
 	if len(out.Grants) == 0 {
@@ -191,6 +195,33 @@ func grants(args []string) error {
 		fmt.Printf("%s  %s  %s  %s  idle %s  session %s\n", g.ID, g.Capability, g.Resource,
 			strings.Join(g.Access, ","), time.Since(g.LastUsed).Round(time.Second), g.SessionID)
 	}
+	return nil
+}
+
+// hook answers one harness hook event. It reads the payload on stdin and writes the
+// harness's response on stdout. For Cursor's pre-tool it also asks the daemon to
+// prepare the session, but a daemon that is down must not block the command.
+func hook(args []string) error {
+	if len(args) != 2 || args[0] != "cursor" {
+		return errors.New("usage: revokd hook cursor <pre-tool|stop|session-end>")
+	}
+	payload := cursor.Parse(os.Stdin)
+	if args[1] == "pre-tool" && payload.ConversationID != "" && len(payload.WorkspaceRoots) > 0 {
+		// Prepare mints when it needs to, so it gets longer than a plain call.
+		_ = daemon.Call("/v1/prepare", daemon.PrepareRequest{
+			Harness: "cursor", SessionID: payload.ConversationID,
+			Workspace: payload.WorkspaceRoots[0], Command: payload.CommandText(),
+		}, &struct{}{}, 20*time.Second)
+	}
+	if args[1] == "stop" || args[1] == "session-end" {
+		reason := "turn_end"
+		if args[1] == "session-end" {
+			reason = "session_end"
+		}
+		_ = daemon.Call("/v1/grant.release", daemon.ReleaseRequest{SessionID: payload.ConversationID, Reason: reason},
+			&daemon.ReleaseResponse{}, 15*time.Second)
+	}
+	cursor.Respond(os.Stdout, args[1], payload)
 	return nil
 }
 
@@ -213,6 +244,18 @@ func env(args []string) error {
 	for _, c := range capabilities() {
 		fmt.Print(c.ShellEnv(run[c.Name()], self))
 	}
+	return nil
+}
+
+func gitShadow(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: revokd git-shadow <system|global>")
+	}
+	path, err := github.GitShadow(args[0])
+	if err != nil {
+		return err
+	}
+	fmt.Println(path)
 	return nil
 }
 

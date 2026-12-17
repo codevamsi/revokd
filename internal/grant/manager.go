@@ -73,6 +73,35 @@ func NewManager(caps []capability.Capability, mirror secret.Store, log *audit.Lo
 
 func mirrorAccount(grantID string) string { return "grant." + grantID }
 
+// Prepare registers the session and grants the default for every capability the command
+// is about to use. It never fails the command: a capability that cannot be granted is
+// skipped, and the command then fails on its own with a clear refusal.
+func (m *Manager) Prepare(ctx context.Context, harness, sessionID, workspace, command string) {
+	if err := m.Touch(harness, sessionID, workspace); err != nil {
+		return
+	}
+	for name, c := range m.caps {
+		if !c.Triggered(command) {
+			continue
+		}
+		resource, err := c.DefaultResource(workspace)
+		if err != nil {
+			continue
+		}
+		if _, err := m.Request(ctx, sessionID, name, resource, c.DefaultAccess(), "auto", oneLine(command)); err != nil {
+			// The refusal is already audited inside Request; this records only the failures
+			// that happened before a decision, such as the provider being unreachable.
+			m.log.Write(audit.Event{Kind: "grant.auto_failed", SessionID: sessionID, Capability: name,
+				Resource: resource, Detail: err.Error()})
+		}
+	}
+	// Rewriting the run file on every command is what tells the shell side the daemon
+	// is alive. A file left untouched belongs to a daemon that can no longer revoke.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_ = m.writeRun(sessionID)
+}
+
 // Touch registers a session or refreshes it. The workspace comes from the harness,
 // never from the agent.
 func (m *Manager) Touch(harness, sessionID, workspace string) error {
@@ -288,6 +317,15 @@ func (m *Manager) writeRun(sessionID string) error {
 		}
 	}
 	return store.WriteRun(sessionID, run)
+}
+
+// oneLine keeps a command out of the audit log when it would span lines, since the
+// log is one JSON object per line.
+func oneLine(command string) string {
+	if strings.ContainsAny(command, "\r\n") {
+		return "(multiline command)"
+	}
+	return command
 }
 
 func newID() string {

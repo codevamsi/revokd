@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"strings"
 
 	"github.com/itskrishna21/revokd/capability"
@@ -16,6 +18,11 @@ const noGrant = "revokd-no-grant"
 // ShellEnv hides the user's GitHub login from git and gh and presents the held grants.
 // gh reads one token, so it gets the workspace repo's grant. git asks the credential
 // helper per repository.
+//
+// Git walks every configured credential helper and stops at the first one that
+// answers, and env-level config can only add helpers, not remove the ones in the
+// user's files. So the snippet points git at a copy of those files with every
+// credential helper removed, then adds revokd's own.
 func (g *GitHub) ShellEnv(held []capability.Held, self string) string {
 	token := noGrant
 	for _, h := range held {
@@ -23,13 +30,9 @@ func (g *GitHub) ShellEnv(held []capability.Held, self string) string {
 			token = h.Secret
 		}
 	}
-	// Env-level git config sits above the user's own files. The empty helper values
-	// drop every helper configured so far for these hosts, including the user's.
 	config := [][2]string{
-		{"credential.https://github.com.helper", ""},
-		{"credential.https://github.com.helper", "!" + quote(self) + " git-credential"},
-		{"credential.https://github.com.useHttpPath", "true"},
-		{"credential.https://gist.github.com.helper", ""},
+		{"credential.helper", "!" + quote(self) + " git-credential"},
+		{"credential.useHttpPath", "true"},
 		{"url.https://github.com/.insteadOf", "git@github.com:"},
 		{"url.https://github.com/.insteadOf", "ssh://git@github.com/"},
 	}
@@ -38,6 +41,13 @@ func (g *GitHub) ShellEnv(held []capability.Held, self string) string {
 	// instead of appending a fresh set every time.
 	b.WriteString(`: "${REVOKD_GIT_BASE:=${GIT_CONFIG_COUNT:-0}}"` + "\n")
 	b.WriteString("export REVOKD_GIT_BASE GIT_TERMINAL_PROMPT=0\n")
+	// Done once per shell: later commands in the same session keep the exports.
+	fmt.Fprintf(&b, `if [ -z "$REVOKD_GIT_SHADOWED" ]; then
+  export REVOKD_GIT_SHADOWED=1
+  export GIT_CONFIG_SYSTEM=$(%s git-shadow system)
+  export GIT_CONFIG_GLOBAL=$(%s git-shadow global)
+fi
+`, quote(self), quote(self))
 	fmt.Fprintf(&b, "export GIT_CONFIG_COUNT=$((REVOKD_GIT_BASE+%d))\n", len(config))
 	for i, kv := range config {
 		fmt.Fprintf(&b, "export \"GIT_CONFIG_KEY_$((REVOKD_GIT_BASE+%d))\"=%s \"GIT_CONFIG_VALUE_$((REVOKD_GIT_BASE+%d))\"=%s\n",
@@ -45,6 +55,51 @@ func (g *GitHub) ShellEnv(held []capability.Held, self string) string {
 	}
 	fmt.Fprintf(&b, "export GH_TOKEN=%s\n", quote(token))
 	return b.String()
+}
+
+// GitShadow copies the system or global git config to a temp file with every
+// credential helper removed, and prints the copy's path. Git then reads the copy
+// instead of the original, so only revokd's helper can answer.
+func GitShadow(scope string) (string, error) {
+	flag := "--" + scope
+	if scope != "system" && scope != "global" {
+		return "", fmt.Errorf("git-shadow scope must be system or global")
+	}
+	origin, err := exec.Command("git", "config", flag, "--list", "--show-origin", "-z").Output()
+	if err != nil || len(origin) == 0 || os.Getenv("GIT_CONFIG_"+strings.ToUpper(scope)) == os.DevNull {
+		return os.DevNull, nil // nothing there to hide
+	}
+	// Each record is "file:<path>\0<key>\n<value>\0", and only the first record
+	// carries the path. git writes the separator as a real NUL byte.
+	records := strings.Split(string(origin), "\x00")
+	_, path, _ := strings.Cut(records[0], ":")
+	src, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	dst, err := os.CreateTemp("", "revokd-gitconfig-")
+	if err != nil {
+		return "", err
+	}
+	scanner := bufio.NewScanner(strings.NewReader(string(src)))
+	skipping := false
+	for scanner.Scan() {
+		line := scanner.Text()
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			// A subsection such as [credential "https://github.com"] holds helpers too.
+			skipping = strings.HasPrefix(trimmed, "[credential]") || strings.HasPrefix(trimmed, "[credential ")
+			if skipping {
+				continue
+			}
+		}
+		if skipping && strings.HasPrefix(trimmed, "helper") {
+			continue
+		}
+		fmt.Fprintln(dst, line)
+	}
+	dst.Close()
+	return dst.Name(), nil
 }
 
 // quote wraps s in single quotes for a POSIX shell.
