@@ -26,6 +26,7 @@ func Dir() string {
 func SocketPath() string { return filepath.Join(Dir(), "revokd.sock") }
 func AuditPath() string  { return filepath.Join(Dir(), "audit.jsonl") }
 func StatePath() string  { return filepath.Join(Dir(), "state.json") }
+func PolicyPath() string { return filepath.Join(Dir(), "policy.toml") }
 func runDir() string     { return filepath.Join(Dir(), "run") }
 
 // EnsureDirs creates the root and run directories, readable by the user only.

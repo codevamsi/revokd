@@ -25,7 +25,6 @@ type fake struct {
 
 func (f *fake) Name() string                              { return "fake" }
 func (f *fake) DefaultResource(string) (string, error)    { return "me/app", nil }
-func (f *fake) DefaultAccess() []string                   { return []string{"contents:write"} }
 func (f *fake) Triggered(command string) bool             { return strings.Contains(command, "git") }
 func (f *fake) ShellEnv([]capability.Held, string) string { return "" }
 func (f *fake) Mint(context.Context, string, []string) (capability.Credential, error) {
@@ -122,6 +121,37 @@ func TestRequestInsideAndOutsidePolicy(t *testing.T) {
 	}
 	if other, _ := store.ReadRun("s2"); len(other) != 0 {
 		t.Errorf("another session must see nothing, got %+v", other)
+	}
+}
+
+func TestPolicyFileIsApplied(t *testing.T) {
+	m, f, _ := setup(t, time.Hour)
+	os.WriteFile(store.PolicyPath(), []byte(strings.TrimSpace(`
+[github]
+idle_ttl = "1m"
+
+[[github.allow]]
+repo = "@workspace"
+access = ["contents:read"]
+`)+"\n"), 0o600)
+
+	if _, err := m.Request(ctx, "s1", "fake", "me/app", []string{"contents:write"}, "request", ""); err == nil {
+		t.Fatal("a write must be denied when the file allows only a read")
+	}
+	if _, err := m.Request(ctx, "s1", "fake", "me/app", []string{"contents:read"}, "request", ""); err != nil {
+		t.Fatal(err)
+	}
+	m.Prepare(ctx, "test", "s1", "/work/app", "git status")
+	if f.minted != 1 {
+		t.Errorf("the automatic grant should reuse the read grant, minted %d", f.minted)
+	}
+	if m.IdleTTL() != time.Minute {
+		t.Errorf("idle timeout = %s", m.IdleTTL())
+	}
+
+	os.WriteFile(store.PolicyPath(), []byte("this is not a policy\n"), 0o600)
+	if _, err := m.Request(ctx, "s1", "fake", "me/app", []string{"contents:read"}, "request", ""); err == nil {
+		t.Fatal("a policy file that cannot be read must deny the request")
 	}
 }
 

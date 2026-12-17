@@ -80,15 +80,23 @@ func (m *Manager) Prepare(ctx context.Context, harness, sessionID, workspace, co
 	if err := m.Touch(harness, sessionID, workspace); err != nil {
 		return
 	}
+	pol, err := m.currentPolicy()
+	if err != nil {
+		m.log.Write(audit.Event{Kind: "policy.invalid", Detail: err.Error()})
+	}
 	for name, c := range m.caps {
-		if !c.Triggered(command) {
+		if err != nil || !c.Triggered(command) {
 			continue
 		}
-		resource, err := c.DefaultResource(workspace)
-		if err != nil {
+		resource, resErr := c.DefaultResource(workspace)
+		if resErr != nil {
 			continue
 		}
-		if _, err := m.Request(ctx, sessionID, name, resource, c.DefaultAccess(), "auto", oneLine(command)); err != nil {
+		access := pol.AutoAccess(resource)
+		if access == nil {
+			continue
+		}
+		if _, err := m.Request(ctx, sessionID, name, resource, access, "auto", oneLine(command)); err != nil {
 			// The refusal is already audited inside Request; this records only the failures
 			// that happened before a decision, such as the provider being unreachable.
 			m.log.Write(audit.Event{Kind: "grant.auto_failed", SessionID: sessionID, Capability: name,
@@ -140,7 +148,12 @@ func (m *Manager) Request(ctx context.Context, sessionID, capName, resource stri
 	}
 	// A workspace without a usable default simply has no default; policy then denies.
 	workspaceResource, _ := c.DefaultResource(session.Workspace)
-	if err := policy.Check(workspaceResource, resource, access); err != nil {
+	pol, err := m.currentPolicy()
+	if err != nil {
+		m.log.Write(audit.Event{Kind: "policy.invalid", Detail: err.Error()})
+		return Grant{}, err
+	}
+	if err := pol.Check(workspaceResource, resource, access); err != nil {
 		m.log.Write(audit.Event{Kind: "grant.denied", SessionID: sessionID, Capability: capName,
 			Resource: resource, Access: access, Detail: err.Error()})
 		return Grant{}, err
@@ -227,7 +240,9 @@ func (m *Manager) Counts() (sessions, grants int) {
 }
 
 // Reap ends grants that have sat idle past the timeout or that the provider has expired.
+// The timeout comes from the policy file, so an edit takes effect on the next pass.
 func (m *Manager) Reap(ctx context.Context) {
+	idle := m.IdleTTL()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
@@ -235,10 +250,24 @@ func (m *Manager) Reap(ctx context.Context) {
 		switch {
 		case !g.ProviderExp.IsZero() && now.After(g.ProviderExp):
 			_ = m.end(ctx, g, "expired", false)
-		case now.Sub(g.LastUsed) > m.idleTTL:
+		case now.Sub(g.LastUsed) > idle:
 			_ = m.end(ctx, g, "idle", true)
 		}
 	}
+}
+
+// IdleTTL reports the timeout the policy currently sets. A file that cannot be
+// parsed keeps the daemon's own timeout, so grants still expire.
+func (m *Manager) IdleTTL() time.Duration {
+	if p, err := m.currentPolicy(); err == nil {
+		return p.IdleTTL
+	}
+	return m.idleTTL
+}
+
+// currentPolicy reads the policy file. A missing file gives the built-in default.
+func (m *Manager) currentPolicy() (policy.Policy, error) {
+	return policy.Load(store.PolicyPath(), m.idleTTL)
 }
 
 // Recover runs once at startup. Grants a previous daemon left behind are revoked;

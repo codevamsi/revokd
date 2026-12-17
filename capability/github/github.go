@@ -51,11 +51,6 @@ func New(secrets secret.Store) *GitHub {
 
 func (g *GitHub) Name() string { return "github" }
 
-// DefaultAccess is what a session gets for its workspace repository without asking.
-func (g *GitHub) DefaultAccess() []string {
-	return []string{"contents:write", "pull_requests:write", "issues:write"}
-}
-
 // Triggered matches a command that is about to call git or gh. A bare occurrence
 // inside another word, such as "digit", does not count.
 func (g *GitHub) Triggered(command string) bool {

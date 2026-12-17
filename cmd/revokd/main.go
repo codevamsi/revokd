@@ -18,15 +18,20 @@ import (
 	"github.com/itskrishna21/revokd/internal/audit"
 	"github.com/itskrishna21/revokd/internal/daemon"
 	"github.com/itskrishna21/revokd/internal/grant"
+	"github.com/itskrishna21/revokd/internal/policy"
 	"github.com/itskrishna21/revokd/internal/secret"
+	"github.com/itskrishna21/revokd/internal/service"
 	"github.com/itskrishna21/revokd/internal/store"
 )
 
 const usage = `revokd gives an agent session narrow, short-lived credentials.
 
 For you:
+  revokd setup                       install the background service, the Cursor hooks, and connect GitHub
+  revokd connect github              connect GitHub on its own
   revokd daemon [--idle-ttl 15m]     run the daemon in the foreground
   revokd status                      show what the daemon is doing
+  revokd policy                      show the access policy in effect
   revokd grants [--all]              list live grants (this session, or all)
   revokd revoke <grant-id> | --all   end grants in any session
 
@@ -53,8 +58,11 @@ func main() {
 		os.Exit(2)
 	}
 	commands := map[string]func([]string) error{
+		"setup":          runSetup,
+		"connect":        connect,
 		"daemon":         runDaemon,
 		"status":         status,
+		"policy":         showPolicy,
 		"grants":         grants,
 		"revoke":         revoke,
 		"request":        request,
@@ -75,6 +83,55 @@ func main() {
 	}
 }
 
+func runSetup([]string) error {
+	binary, err := service.InstallBinary()
+	if err != nil {
+		return err
+	}
+	if err := service.InstallService(binary); err != nil {
+		return err
+	}
+	if err := cursor.InstallHooks(cursor.HooksPath(), binary); err != nil {
+		return err
+	}
+	fmt.Printf("revokd is running in the background, and Cursor will call it.\nPolicy file, if you want one: %s\n", store.PolicyPath())
+	return connect([]string{"github"})
+}
+
+func connect(args []string) error {
+	if len(args) != 1 || args[0] != "github" {
+		return errors.New("usage: revokd connect github")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+	err := github.New(keychain).Connect(ctx)
+	if errors.Is(err, github.ErrAlreadyConnected) {
+		fmt.Println("GitHub is already connected")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	fmt.Println("GitHub is connected")
+	return nil
+}
+
+func showPolicy([]string) error {
+	p, err := policy.Load(store.PolicyPath(), 15*time.Minute)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("source: %s\nidle timeout: %s\n", p.Source, p.IdleTTL)
+	if len(p.Rules) == 0 {
+		fmt.Println("allows nothing")
+		return nil
+	}
+	for _, rule := range p.Rules {
+		fmt.Printf("allow %s: %s\n", rule.Repo, strings.Join(rule.Access, ", "))
+	}
+	return nil
+}
+
 func runDaemon(args []string) error {
 	flags := flag.NewFlagSet("daemon", flag.ExitOnError)
 	idleTTL := flags.Duration("idle-ttl", 15*time.Minute, "end a grant after this long without use")
@@ -92,7 +149,7 @@ func runDaemon(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	fmt.Fprintf(os.Stderr, "revokd: listening on %s (idle timeout %s)\n", store.SocketPath(), *idleTTL)
-	return daemon.Serve(ctx, manager, names, *idleTTL)
+	return daemon.Serve(ctx, manager, names)
 }
 
 func status([]string) error {

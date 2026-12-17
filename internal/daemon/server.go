@@ -65,7 +65,7 @@ type Status struct {
 }
 
 // Serve runs until ctx is cancelled, then revokes every live grant before returning.
-func Serve(ctx context.Context, m *grant.Manager, capabilities []string, idleTTL time.Duration) error {
+func Serve(ctx context.Context, m *grant.Manager, capabilities []string) error {
 	if err := store.EnsureDirs(); err != nil {
 		return err
 	}
@@ -108,7 +108,7 @@ func Serve(ctx context.Context, m *grant.Manager, capabilities []string, idleTTL
 	handle(mux, "/v1/status", func(context.Context, struct{}) (any, error) {
 		sessions, grants := m.Counts()
 		return Status{PID: os.Getpid(), Capabilities: capabilities, Sessions: sessions, Grants: grants,
-			IdleTTL: idleTTL.String()}, nil
+			IdleTTL: m.IdleTTL().String()}, nil
 	})
 
 	server := &http.Server{Handler: mux}
