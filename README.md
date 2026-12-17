@@ -9,10 +9,10 @@ revokd is the connector between an agent and the tools it needs. The agent has a
 On a Mac, with Homebrew:
 
 ```
-brew install itskrishna21/revokd/revokd
+brew install almostkrishna/revokd/revokd
 revokd setup
 ```
 
-Without Homebrew, download the Mac binary from the [releases](https://github.com/itskrishna21/revokd/releases) page, put it on your PATH, and run `revokd setup`.
+Without Homebrew, download the Mac binary from the [releases](https://github.com/almostkrishna/revokd/releases) page, put it on your PATH, and run `revokd setup`.
 
 `setup` starts the background service, adds the Cursor hooks, and connects GitHub. That is the only prompt. After an upgrade, run `revokd setup` again.

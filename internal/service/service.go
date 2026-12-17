@@ -8,7 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"github.com/itskrishna21/revokd/internal/store"
+	"github.com/almostkrishna/revokd/internal/store"
 )
 
 const label = "dev.revokd.agent"

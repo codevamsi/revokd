@@ -14,9 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/itskrishna21/revokd/capability"
-	"github.com/itskrishna21/revokd/internal/policy"
-	"github.com/itskrishna21/revokd/internal/secret"
+	"github.com/almostkrishna/revokd/capability"
+	"github.com/almostkrishna/revokd/internal/policy"
+	"github.com/almostkrishna/revokd/internal/secret"
 )
 
 // Account is the Keychain item holding the root credentials.

@@ -11,8 +11,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/itskrishna21/revokd/internal/grant"
-	"github.com/itskrishna21/revokd/internal/store"
+	"github.com/almostkrishna/revokd/internal/grant"
+	"github.com/almostkrishna/revokd/internal/store"
 )
 
 const reapEvery = 30 * time.Second
