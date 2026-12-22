@@ -19,6 +19,7 @@ import (
 	"github.com/codevamsi/revokd/internal/daemon"
 	"github.com/codevamsi/revokd/internal/grant"
 	"github.com/codevamsi/revokd/internal/policy"
+	"github.com/codevamsi/revokd/internal/scan"
 	"github.com/codevamsi/revokd/internal/secret"
 	"github.com/codevamsi/revokd/internal/service"
 	"github.com/codevamsi/revokd/internal/store"
@@ -27,6 +28,7 @@ import (
 const usage = `revokd gives an agent session narrow, short-lived credentials.
 
 For you:
+  revokd scan                        show what an agent can already reach, with no revokd in the middle
   revokd setup                       install the background service, the Cursor hooks, and connect GitHub
   revokd connect github              connect GitHub on its own
   revokd daemon [--idle-ttl 15m]     run the daemon in the foreground
@@ -58,6 +60,7 @@ func main() {
 		os.Exit(2)
 	}
 	commands := map[string]func([]string) error{
+		"scan":           runScan,
 		"setup":          runSetup,
 		"connect":        connect,
 		"daemon":         runDaemon,
@@ -81,6 +84,18 @@ func main() {
 		fmt.Fprintln(os.Stderr, "revokd:", err)
 		os.Exit(1)
 	}
+}
+
+func runScan(args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: revokd scan")
+	}
+	workspace, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	scan.Write(os.Stdout, scan.Live(workspace))
+	return nil
 }
 
 func runSetup([]string) error {

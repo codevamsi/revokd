@@ -4,6 +4,16 @@ revok.dev
 
 revokd is the connector between an agent and the tools it needs. The agent has access only while it needs it.
 
+## Scan
+
+See what an agent can already reach, with no revokd in the middle:
+
+```
+revokd scan
+```
+
+This needs no setup and prints no secret values.
+
 ## Install
 
 On a Mac, with Homebrew:
