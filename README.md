@@ -25,11 +25,13 @@ revokd setup
 
 Without Homebrew, download the Mac binary from the [releases](https://github.com/codevamsi/revokd/releases) page, put it on your PATH, and run `revokd setup`. If macOS kills that file, run `xattr -d com.apple.quarantine` on it.
 
-`setup` starts the background service, adds the Cursor hooks, and connects GitHub. That is the only prompt. After an upgrade, run `revokd setup` again.
+`setup` starts the background service, adds the Cursor hooks, and connects GitHub. After an upgrade, run `revokd setup` again.
 
 ## After setup
 
 Cursor asks revokd before the agent runs a command. The agent can still work in the project. GitHub works when revokd allows it, for the repo the session is in.
+
+If a command needs another repo, revokd asks you once for that session: Allow or Deny. The agent cannot edit the allow list.
 
 The agent cannot read saved logins on this Mac: GitHub, SSH keys, cloud keys, and the Keychain. Your own Terminal is unchanged.
 
@@ -59,7 +61,7 @@ See what sessions are allowed:
 revokd policy
 ```
 
-With no file, a session may read and write the repo it is in: code, pull requests, and issues. To change that, write `~/.revokd/policy.toml`.
+With no file, a session may read and write the repo it is in: code, pull requests, and issues. A repo named in `~/.revokd/policy.toml` is allowed with no ask. Anything else asks you.
 
 ## Log
 

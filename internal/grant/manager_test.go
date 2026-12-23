@@ -21,10 +21,13 @@ type fake struct {
 	revoked   map[string]bool
 	revokeErr error
 	expiresIn time.Duration
+	named     string
 }
 
 func (f *fake) Name() string                              { return "fake" }
 func (f *fake) DefaultResource(string) (string, error)    { return "me/app", nil }
+func (f *fake) NamedResource(string) string               { return f.named }
+func (f *fake) CommandAccess(string) []string             { return []string{"contents:read"} }
 func (f *fake) Triggered(command string) bool             { return strings.Contains(command, "git") }
 func (f *fake) ShellEnv([]capability.Held, string) string { return "" }
 func (f *fake) Mint(context.Context, string, []string) (capability.Credential, error) {
@@ -48,6 +51,7 @@ func setup(t *testing.T, idleTTL time.Duration) (*Manager, *fake, secret.Memory)
 	f := &fake{revoked: map[string]bool{}, expiresIn: time.Hour}
 	mirror := secret.Memory{}
 	m := NewManager([]capability.Capability{f}, mirror, nil, idleTTL)
+	m.Ask = func(string, []string) bool { return false }
 	if err := m.Touch("test", "s1", "/work/app"); err != nil {
 		t.Fatal(err)
 	}
@@ -227,6 +231,81 @@ func TestReapEndsIdleAndExpired(t *testing.T) {
 	}
 	if f.revoked["secret-2"] {
 		t.Error("an already expired grant needs no revoke call")
+	}
+}
+
+func TestAskAllowsOncePerSession(t *testing.T) {
+	m, f, _ := setup(t, time.Hour)
+	asked := 0
+	m.Ask = func(resource string, access []string) bool {
+		asked++
+		if resource != "me/other" {
+			t.Errorf("asked for %s", resource)
+		}
+		return true
+	}
+
+	g, err := m.Request(ctx, "s1", "fake", "me/other", []string{"contents:read"}, "request", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if g.Resource != "me/other" || f.minted != 1 || asked != 1 {
+		t.Fatalf("allow should mint once, grant=%+v minted=%d asked=%d", g, f.minted, asked)
+	}
+
+	if _, err := m.Release(ctx, "s1", "", "turn_end"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Request(ctx, "s1", "fake", "me/other", []string{"contents:read"}, "request", ""); err != nil {
+		t.Fatal(err)
+	}
+	if asked != 1 {
+		t.Fatalf("the same session should not be asked again, asked %d", asked)
+	}
+
+	if _, err := m.Release(ctx, "s1", "", "session_end"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Request(ctx, "s1", "fake", "me/other", []string{"contents:read"}, "request", ""); err != nil {
+		t.Fatal(err)
+	}
+	if asked != 2 {
+		t.Fatalf("a new session turn after session_end should ask again, asked %d", asked)
+	}
+}
+
+func TestAskDenyDoesNotMint(t *testing.T) {
+	m, f, _ := setup(t, time.Hour)
+	asked := 0
+	m.Ask = func(string, []string) bool {
+		asked++
+		return false
+	}
+	if _, err := m.Request(ctx, "s1", "fake", "me/other", []string{"contents:read"}, "request", ""); err == nil {
+		t.Fatal("deny must refuse the grant")
+	}
+	if _, err := m.Request(ctx, "s1", "fake", "me/other", []string{"contents:read"}, "request", ""); err == nil {
+		t.Fatal("a denied session must stay denied")
+	}
+	if f.minted != 0 || asked != 1 {
+		t.Fatalf("deny should mint nothing and ask once, minted=%d asked=%d", f.minted, asked)
+	}
+}
+
+func TestPrepareAsksForNamedRepo(t *testing.T) {
+	m, f, _ := setup(t, time.Hour)
+	f.named = "me/other"
+	m.Ask = func(resource string, access []string) bool {
+		return resource == "me/other" && len(access) == 1 && access[0] == "contents:read"
+	}
+	m.Prepare(ctx, "test", "s1", "/work/app", "git push")
+	live := m.List("s1")
+	if len(live) != 1 || live[0].Resource != "me/other" {
+		t.Fatalf("named repo should be granted after Allow, got %+v", live)
+	}
+	run, _ := store.ReadRun("s1")
+	if len(run["fake"]) != 1 || !run["fake"][0].Active {
+		t.Fatalf("the named grant should be active, got %+v", run)
 	}
 }
 

@@ -85,6 +85,7 @@ func Profile(home, session string) string {
 	if session != "" {
 		fmt.Fprintf(&b, "(allow file-read* (literal %q))\n", filepath.Join(runDir, session+".json"))
 	}
+	deny("literal", resolve(store.PolicyPath()))
 	return b.String()
 }
 
@@ -107,6 +108,9 @@ func Hidden(path string) bool {
 		if abs == resolve(filepath.Join(home, rel)) {
 			return true
 		}
+	}
+	if abs == resolve(store.PolicyPath()) {
+		return true
 	}
 	return under(abs, resolve(filepath.Join(store.Dir(), "run")))
 }

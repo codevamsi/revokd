@@ -210,7 +210,7 @@ func request(args []string) error {
 	err = daemon.Call("/v1/grant.request", daemon.GrantRequest{
 		SessionID: id, Capability: args[0], Resource: args[1],
 		Access: strings.Split(*access, ","), Reason: *reason,
-	}, &g, time.Minute)
+	}, &g, 5*time.Minute)
 	if err != nil {
 		return err
 	}
@@ -315,7 +315,7 @@ func hook(args []string) error {
 		_ = daemon.Call("/v1/prepare", daemon.PrepareRequest{
 			Harness: "cursor", SessionID: payload.ConversationID,
 			Workspace: payload.WorkspaceRoots[0], Command: payload.CommandText(),
-		}, &struct{}{}, 20*time.Second)
+		}, &struct{}{}, 5*time.Minute)
 	}
 	if args[1] == "stop" || args[1] == "session-end" {
 		reason := "turn_end"

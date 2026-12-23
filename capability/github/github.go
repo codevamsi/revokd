@@ -196,6 +196,36 @@ func (g *GitHub) Revoke(ctx context.Context, token string) error {
 	return fmt.Errorf("github would not revoke the token (%d): %s", status, out.Message)
 }
 
+var (
+	repoFlag = regexp.MustCompile(`(?:^|[\s])(?:--repo|-R)(?:=|\s+)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)`)
+	ghURL    = regexp.MustCompile(`github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)`)
+)
+
+// NamedResource is the repo named by --repo, -R, or a github.com URL.
+func (g *GitHub) NamedResource(command string) string {
+	if m := repoFlag.FindStringSubmatch(command); m != nil {
+		return strings.TrimSuffix(m[1], ".git")
+	}
+	if m := ghURL.FindStringSubmatch(command); m != nil {
+		return strings.TrimSuffix(m[1], ".git")
+	}
+	return ""
+}
+
+// CommandAccess is the access a command on a named repo likely needs.
+func (g *GitHub) CommandAccess(command string) []string {
+	switch {
+	case strings.Contains(command, "issue"):
+		return []string{"issues:write"}
+	case strings.Contains(command, "pr ") || strings.Contains(command, "pull"):
+		return []string{"pull_requests:write"}
+	case strings.Contains(command, "push"):
+		return []string{"contents:write"}
+	default:
+		return []string{"contents:read"}
+	}
+}
+
 // DefaultResource is the repository behind the workspace's origin remote.
 func (g *GitHub) DefaultResource(workspace string) (string, error) {
 	out, err := exec.Command("git", "-C", workspace, "remote", "get-url", "origin").Output()

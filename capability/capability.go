@@ -19,6 +19,9 @@ type Held struct {
 	Secret   string   `json:"secret"`
 	// Default marks the grant for the workspace's own resource.
 	Default bool `json:"default"`
+	// Active marks the grant this command should present, when the command
+	// named a resource other than the workspace default.
+	Active bool `json:"active,omitempty"`
 }
 
 // Capability is one service, such as GitHub.
@@ -27,6 +30,10 @@ type Capability interface {
 	// DefaultResource says what "@workspace" means for this service, for example the
 	// repository behind the workspace's origin remote.
 	DefaultResource(workspace string) (string, error)
+	// NamedResource is a resource the command itself names, or "" to use the default.
+	NamedResource(command string) string
+	// CommandAccess is the access a named-resource command likely needs.
+	CommandAccess(command string) []string
 	// Triggered reports whether a shell command is about to need this service.
 	Triggered(command string) bool
 	Mint(ctx context.Context, resource string, access []string) (Credential, error)
