@@ -27,8 +27,16 @@ const noGrant = "revokd-no-grant"
 func (g *GitHub) ShellEnv(held []capability.Held, self string) string {
 	token := noGrant
 	for _, h := range held {
-		if token == noGrant || h.Default {
+		if h.Active {
 			token = h.Secret
+			break
+		}
+	}
+	if token == noGrant {
+		for _, h := range held {
+			if token == noGrant || h.Default {
+				token = h.Secret
+			}
 		}
 	}
 	config := [][2]string{

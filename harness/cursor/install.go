@@ -42,6 +42,7 @@ func InstallHooks(path, binary string) error {
 		"command":    quoteCommand(binary) + " hook cursor pre-tool",
 		"matcher":    "Shell",
 		"failClosed": true,
+		"timeout":    300,
 	})
 	add(hooks, "beforeReadFile", map[string]any{
 		"command":    quoteCommand(binary) + " hook cursor read-file",
@@ -80,6 +81,9 @@ func add(hooks map[string]any, event string, entry map[string]any) {
 		if existing["command"] == entry["command"] {
 			if v, ok := entry["failClosed"]; ok {
 				existing["failClosed"] = v
+			}
+			if v, ok := entry["timeout"]; ok {
+				existing["timeout"] = v
 			}
 			hooks[event] = list
 			return

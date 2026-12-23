@@ -17,6 +17,7 @@ import (
 	"github.com/codevamsi/revokd/capability"
 	"github.com/codevamsi/revokd/internal/audit"
 	"github.com/codevamsi/revokd/internal/policy"
+	"github.com/codevamsi/revokd/internal/prompt"
 	"github.com/codevamsi/revokd/internal/secret"
 	"github.com/codevamsi/revokd/internal/store"
 )
@@ -43,16 +44,29 @@ type Grant struct {
 	ProviderExp time.Time `json:"provider_exp"`
 }
 
+// approval is one Allow or Deny the human already gave this session.
+type approval struct {
+	Capability string
+	Resource   string
+	Access     []string
+}
+
 type Manager struct {
 	caps    map[string]capability.Capability
 	mirror  secret.Store // copy of live secrets, so a restarted daemon can revoke leftovers
 	log     *audit.Log
 	idleTTL time.Duration
+	// Ask is the human prompt. Tests replace it. Nil means the Mac dialog.
+	Ask func(resource string, access []string) bool
 
-	mu       sync.Mutex
-	sessions map[string]*Session
-	grants   map[string]*Grant // live grants only
-	secrets  map[string]string
+	mu        sync.Mutex
+	sessions  map[string]*Session
+	grants    map[string]*Grant // live grants only
+	secrets   map[string]string
+	allowed   map[string][]approval
+	denied    map[string][]approval
+	active    map[string]string // session -> resource this command should present
+	prompting sync.Mutex
 }
 
 func NewManager(caps []capability.Capability, mirror secret.Store, log *audit.Log, idleTTL time.Duration) *Manager {
@@ -64,6 +78,9 @@ func NewManager(caps []capability.Capability, mirror secret.Store, log *audit.Lo
 		sessions: map[string]*Session{},
 		grants:   map[string]*Grant{},
 		secrets:  map[string]string{},
+		allowed:  map[string][]approval{},
+		denied:   map[string][]approval{},
+		active:   map[string]string{},
 	}
 	for _, c := range caps {
 		m.caps[c.Name()] = c
@@ -80,6 +97,17 @@ func (m *Manager) Prepare(ctx context.Context, harness, sessionID, workspace, co
 	if err := m.Touch(harness, sessionID, workspace); err != nil {
 		return
 	}
+	if capName, resource, access, reason, ok := parseRequest(command); ok {
+		if _, err := m.Request(ctx, sessionID, capName, resource, access, "request", reason); err != nil {
+			m.log.Write(audit.Event{Kind: "grant.auto_failed", SessionID: sessionID, Capability: capName,
+				Resource: resource, Detail: err.Error()})
+		}
+		m.mu.Lock()
+		m.active[sessionID] = resource
+		_ = m.writeRun(sessionID)
+		m.mu.Unlock()
+		return
+	}
 	pol, err := m.currentPolicy()
 	if err != nil {
 		m.log.Write(audit.Event{Kind: "policy.invalid", Detail: err.Error()})
@@ -88,20 +116,36 @@ func (m *Manager) Prepare(ctx context.Context, harness, sessionID, workspace, co
 		if err != nil || !c.Triggered(command) {
 			continue
 		}
-		resource, resErr := c.DefaultResource(workspace)
-		if resErr != nil {
+		workspaceResource, resErr := c.DefaultResource(workspace)
+		resource := workspaceResource
+		named := c.NamedResource(command)
+		if named != "" {
+			resource = named
+		} else if resErr != nil {
 			continue
 		}
-		access := pol.AutoAccess(resource)
-		if access == nil {
-			continue
+		origin := "auto"
+		var access []string
+		if named == "" || strings.EqualFold(resource, workspaceResource) {
+			access = pol.AutoAccess(workspaceResource)
+			if access == nil {
+				continue
+			}
+		} else {
+			access = c.CommandAccess(command)
+			if pol.Check(workspaceResource, resource, access) != nil {
+				origin = "request"
+			}
 		}
-		if _, err := m.Request(ctx, sessionID, name, resource, access, "auto", oneLine(command)); err != nil {
+		if _, err := m.Request(ctx, sessionID, name, resource, access, origin, oneLine(command)); err != nil {
 			// The refusal is already audited inside Request; this records only the failures
 			// that happened before a decision, such as the provider being unreachable.
 			m.log.Write(audit.Event{Kind: "grant.auto_failed", SessionID: sessionID, Capability: name,
 				Resource: resource, Detail: err.Error()})
 		}
+		m.mu.Lock()
+		m.active[sessionID] = resource
+		m.mu.Unlock()
 	}
 	// Rewriting the run file on every command is what tells the shell side the daemon
 	// is alive. A file left untouched belongs to a daemon that can no longer revoke.
@@ -133,17 +177,18 @@ func (m *Manager) Touch(harness, sessionID, workspace string) error {
 	return nil
 }
 
-// Request grants access if policy allows it, reusing a live grant that already covers it.
+// Request grants access if policy allows it, or if the human allows it for this
+// session. A live grant that already covers the request is reused.
 func (m *Manager) Request(ctx context.Context, sessionID, capName, resource string, access []string, origin, reason string) (Grant, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	session, ok := m.sessions[sessionID]
 	if !ok {
+		m.mu.Unlock()
 		return Grant{}, fmt.Errorf("unknown session %q", sessionID)
 	}
 	c, ok := m.caps[capName]
 	if !ok {
+		m.mu.Unlock()
 		return Grant{}, fmt.Errorf("unknown capability %q", capName)
 	}
 	// A workspace without a usable default simply has no default; policy then denies.
@@ -151,13 +196,37 @@ func (m *Manager) Request(ctx context.Context, sessionID, capName, resource stri
 	pol, err := m.currentPolicy()
 	if err != nil {
 		m.log.Write(audit.Event{Kind: "policy.invalid", Detail: err.Error()})
+		m.mu.Unlock()
 		return Grant{}, err
 	}
 	if err := pol.Check(workspaceResource, resource, access); err != nil {
-		m.log.Write(audit.Event{Kind: "grant.denied", SessionID: sessionID, Capability: capName,
-			Resource: resource, Access: access, Detail: err.Error()})
-		return Grant{}, err
+		if m.covers(m.denied[sessionID], capName, resource, access) {
+			m.log.Write(audit.Event{Kind: "grant.denied", SessionID: sessionID, Capability: capName,
+				Resource: resource, Access: access, Detail: "human denied this session"})
+			m.mu.Unlock()
+			return Grant{}, fmt.Errorf("denied for this session")
+		}
+		if !m.covers(m.allowed[sessionID], capName, resource, access) {
+			m.mu.Unlock()
+			m.prompting.Lock()
+			allowed := m.ask(resource, access)
+			m.prompting.Unlock()
+			m.mu.Lock()
+			if _, ok := m.sessions[sessionID]; !ok {
+				m.mu.Unlock()
+				return Grant{}, fmt.Errorf("unknown session %q", sessionID)
+			}
+			if !allowed {
+				m.denied[sessionID] = append(m.denied[sessionID], approval{Capability: capName, Resource: resource, Access: access})
+				m.log.Write(audit.Event{Kind: "grant.denied", SessionID: sessionID, Capability: capName,
+					Resource: resource, Access: access, Detail: "human denied this session"})
+				m.mu.Unlock()
+				return Grant{}, fmt.Errorf("denied for this session")
+			}
+			m.allowed[sessionID] = append(m.allowed[sessionID], approval{Capability: capName, Resource: resource, Access: access})
+		}
 	}
+	defer m.mu.Unlock()
 
 	var old *Grant
 	for _, g := range m.grants {
@@ -215,6 +284,17 @@ func (m *Manager) Release(ctx context.Context, sessionID, grantID, reason string
 	}
 	if grantID != "" && ended == 0 && len(errs) == 0 {
 		return 0, fmt.Errorf("no live grant %q", grantID)
+	}
+	if reason == "session_end" || reason == "shutdown" || reason == "restart" {
+		if sessionID == "" {
+			m.allowed = map[string][]approval{}
+			m.denied = map[string][]approval{}
+			m.active = map[string]string{}
+		} else {
+			delete(m.allowed, sessionID)
+			delete(m.denied, sessionID)
+			delete(m.active, sessionID)
+		}
 	}
 	return ended, errors.Join(errs...)
 }
@@ -342,6 +422,7 @@ func (m *Manager) writeRun(sessionID string) error {
 		if g.SessionID == sessionID {
 			run[g.Capability] = append(run[g.Capability], capability.Held{
 				Resource: g.Resource, Access: g.Access, Secret: m.secrets[g.ID], Default: g.Default,
+				Active: m.active[sessionID] != "" && strings.EqualFold(g.Resource, m.active[sessionID]),
 			})
 		}
 	}
@@ -361,4 +442,47 @@ func newID() string {
 	b := make([]byte, 8)
 	rand.Read(b)
 	return hex.EncodeToString(b)
+}
+
+func (m *Manager) ask(resource string, access []string) bool {
+	if m.Ask != nil {
+		return m.Ask(resource, access)
+	}
+	return prompt.Ask(resource, access)
+}
+
+func (m *Manager) covers(list []approval, capName, resource string, access []string) bool {
+	for _, a := range list {
+		if a.Capability == capName && strings.EqualFold(a.Resource, resource) && policy.Covers(a.Access, access) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseRequest reads `revokd request <capability> <resource> --access a,b`.
+func parseRequest(command string) (capName, resource string, access []string, reason string, ok bool) {
+	fields := strings.Fields(command)
+	for i := 0; i < len(fields)-3; i++ {
+		if fields[i] != "request" {
+			continue
+		}
+		capName, resource = fields[i+1], fields[i+2]
+		for j := i + 3; j < len(fields); j++ {
+			switch {
+			case fields[j] == "--access" && j+1 < len(fields):
+				access = strings.Split(fields[j+1], ",")
+				j++
+			case strings.HasPrefix(fields[j], "--access="):
+				access = strings.Split(strings.TrimPrefix(fields[j], "--access="), ",")
+			case fields[j] == "--reason" && j+1 < len(fields):
+				reason = strings.Trim(fields[j+1], `"'`)
+				j++
+			}
+		}
+		if capName != "" && resource != "" && len(access) > 0 {
+			return capName, resource, access, reason, true
+		}
+	}
+	return "", "", nil, "", false
 }

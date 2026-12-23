@@ -71,6 +71,12 @@ func TestRespondRead(t *testing.T) {
 	}
 
 	out.Reset()
+	RespondRead(&out, ReadRequest{FilePath: filepath.Join(home, ".revokd", "policy.toml")})
+	if err := json.Unmarshal(out.Bytes(), &deny); err != nil || deny["permission"] != "deny" {
+		t.Fatalf("policy.toml should be denied, got %s", out.String())
+	}
+
+	out.Reset()
 	RespondRead(&out, ReadRequest{FilePath: filepath.Join(home, "project", "README.md")})
 	var allow map[string]string
 	if err := json.Unmarshal(out.Bytes(), &allow); err != nil || allow["permission"] != "allow" {

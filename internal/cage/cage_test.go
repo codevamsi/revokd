@@ -20,12 +20,12 @@ func TestHidden(t *testing.T) {
 		filepath.Join(home, ".ssh/id_ed25519"),
 		filepath.Join(home, ".npmrc"),
 		filepath.Join(home, ".revokd/run/other.json"),
+		filepath.Join(home, ".revokd/policy.toml"),
 		"/Library/Keychains/System.keychain",
 	}
 	no := []string{
 		filepath.Join(home, "project/README.md"),
 		filepath.Join(home, ".config/gh-other/file"),
-		filepath.Join(home, ".revokd/policy.toml"),
 	}
 	for _, p := range yes {
 		if !Hidden(p) {
@@ -50,6 +50,7 @@ func TestProfileHidesLoginsAndKeepsThisRunFile(t *testing.T) {
 		filepath.Join(home, ".config/gh"),
 		filepath.Join(home, ".revokd/run"),
 		filepath.Join(home, ".revokd/run/sess1.json"),
+		filepath.Join(home, ".revokd/policy.toml"),
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("profile missing %s:\n%s", want, text)
@@ -67,6 +68,7 @@ func TestCageBlocksSavedLoginAndAllowsWorkspace(t *testing.T) {
 	mustWrite(t, filepath.Join(home, ".aws/credentials"), "secret")
 	mustWrite(t, filepath.Join(home, ".revokd/run/sess1.json"), "{}")
 	mustWrite(t, filepath.Join(home, ".revokd/run/other.json"), "token")
+	mustWrite(t, filepath.Join(home, ".revokd/policy.toml"), "secret-policy")
 	work := filepath.Join(home, "project")
 	mustWrite(t, filepath.Join(work, "README.md"), "ok")
 
@@ -79,6 +81,9 @@ func TestCageBlocksSavedLoginAndAllowsWorkspace(t *testing.T) {
 	}
 	if out, err := exec.Command(sandboxExec, "-f", profile, "/bin/cat", filepath.Join(home, ".revokd/run/other.json")).CombinedOutput(); err == nil {
 		t.Fatalf("caged cat of another session run file succeeded: %s", out)
+	}
+	if out, err := exec.Command(sandboxExec, "-f", profile, "/bin/cat", filepath.Join(home, ".revokd/policy.toml")).CombinedOutput(); err == nil {
+		t.Fatalf("caged cat of policy.toml succeeded: %s", out)
 	}
 	out, err := exec.Command(sandboxExec, "-f", profile, "/bin/cat", filepath.Join(home, ".revokd/run/sess1.json")).CombinedOutput()
 	if err != nil {

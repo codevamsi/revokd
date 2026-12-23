@@ -36,6 +36,25 @@ func TestTriggered(t *testing.T) {
 	}
 }
 
+func TestNamedResourceAndAccess(t *testing.T) {
+	g := New(nil)
+	cases := map[string]string{
+		"gh issue create --repo me/other":          "me/other",
+		"gh api -R me/other /repos/me/other":       "me/other",
+		"gh issue list --repo=me/other":            "me/other",
+		"git push https://github.com/me/other.git": "me/other",
+		"gh issue list":                            "",
+	}
+	for command, want := range cases {
+		if got := g.NamedResource(command); got != want {
+			t.Errorf("NamedResource(%q) = %q, want %q", command, got, want)
+		}
+	}
+	if got := g.CommandAccess("gh issue create --repo me/other"); len(got) != 1 || got[0] != "issues:write" {
+		t.Errorf("issue command access = %v", got)
+	}
+}
+
 func TestParseRemote(t *testing.T) {
 	cases := map[string]string{
 		"https://github.com/me/app.git":            "me/app",
@@ -207,6 +226,14 @@ echo "rewrite=$(git config --get-all url.https://github.com/.insteadOf | tr '\n'
 				t.Errorf("%s: missing %q in:\n%s", shell, want, out)
 			}
 		}
+	}
+
+	active := g.ShellEnv([]capability.Held{
+		{Resource: "me/app", Secret: "token-app", Default: true},
+		{Resource: "me/other", Secret: "token-other", Active: true},
+	}, self)
+	if !strings.Contains(active, "GH_TOKEN='token-other'") {
+		t.Errorf("an active grant should win over the workspace grant, got:\n%s", active)
 	}
 
 	if shadow := g.ShellEnv(nil, self); !strings.Contains(shadow, "GH_TOKEN='"+noGrant+"'") {
