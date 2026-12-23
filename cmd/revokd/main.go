@@ -3,6 +3,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -45,6 +46,7 @@ Plumbing, called by hooks:
   revokd hook cursor <event>        answer one Cursor hook event
   revokd env --session <id>         print the shell env for a session
   revokd git-credential <operation> git credential helper
+  revokd gh-shadow                  print a gh config dir with tokens removed
 `
 
 var keychain = secret.Keychain{Service: "revokd"}
@@ -74,6 +76,7 @@ func main() {
 		"env":            env,
 		"git-credential": gitCredential,
 		"git-shadow":     gitShadow,
+		"gh-shadow":      ghShadow,
 	}
 	run, ok := commands[os.Args[1]]
 	if !ok {
@@ -275,7 +278,13 @@ func grants(args []string) error {
 // prepare the session, but a daemon that is down must not block the command.
 func hook(args []string) error {
 	if len(args) != 2 || args[0] != "cursor" {
-		return errors.New("usage: revokd hook cursor <pre-tool|stop|session-end>")
+		return errors.New("usage: revokd hook cursor <pre-tool|read-file|stop|session-end>")
+	}
+	if args[1] == "read-file" {
+		var req cursor.ReadRequest
+		_ = json.NewDecoder(os.Stdin).Decode(&req)
+		cursor.RespondRead(os.Stdout, req)
+		return nil
 	}
 	payload := cursor.Parse(os.Stdin)
 	if args[1] == "pre-tool" && payload.ConversationID != "" && len(payload.WorkspaceRoots) > 0 {
@@ -316,6 +325,18 @@ func env(args []string) error {
 	for _, c := range capabilities() {
 		fmt.Print(c.ShellEnv(run[c.Name()], self))
 	}
+	return nil
+}
+
+func ghShadow(args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: revokd gh-shadow")
+	}
+	path, err := github.GHShadow()
+	if err != nil {
+		return err
+	}
+	fmt.Println(path)
 	return nil
 }
 
