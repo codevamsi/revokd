@@ -36,6 +36,7 @@ For you:
   revokd status                      show what the daemon is doing
   revokd policy                      show the access policy in effect
   revokd grants [--all]              list live grants (this session, or all)
+  revokd log [--session id] [--since 24h]  print the audit log
   revokd revoke <grant-id> | --all   end grants in any session
 
 For the agent, inside a session:
@@ -69,6 +70,7 @@ func main() {
 		"status":         status,
 		"policy":         showPolicy,
 		"grants":         grants,
+		"log":            showLog,
 		"revoke":         revoke,
 		"request":        request,
 		"release":        release,
@@ -246,6 +248,27 @@ func revoke(args []string) error {
 		return err
 	}
 	fmt.Printf("revoked %d grant(s)\n", out.Revoked)
+	return nil
+}
+
+func showLog(args []string) error {
+	flags := flag.NewFlagSet("log", flag.ExitOnError)
+	sessionID := flags.String("session", "", "only this session")
+	since := flags.String("since", "", "only events this recent, for example 24h")
+	flags.Parse(args)
+	var cutoff time.Time
+	if *since != "" {
+		d, err := time.ParseDuration(*since)
+		if err != nil {
+			return fmt.Errorf("--since must be a duration, for example 24h")
+		}
+		cutoff = time.Now().Add(-d)
+	}
+	events, err := audit.Read(store.AuditPath())
+	if err != nil {
+		return err
+	}
+	audit.WriteText(os.Stdout, audit.Filter(events, *sessionID, cutoff))
 	return nil
 }
 
