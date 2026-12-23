@@ -27,6 +27,40 @@ Without Homebrew, download the Mac binary from the [releases](https://github.com
 
 `setup` starts the background service, adds the Cursor hooks, and connects GitHub. That is the only prompt. After an upgrade, run `revokd setup` again.
 
+## After setup
+
+Cursor asks revokd before the agent runs a command. The agent can still work in the project. GitHub works when revokd allows it, for the repo the session is in.
+
+The agent cannot read saved logins on this Mac: GitHub, SSH keys, cloud keys, and the Keychain. Your own Terminal is unchanged.
+
+Access ends when the agent's turn ends, or after 15 minutes without use.
+
+## Grants
+
+See what a session has right now:
+
+```
+revokd grants --all
+```
+
+End them with:
+
+```
+revokd revoke --all
+```
+
+`revokd status` shows whether revokd is running.
+
+## Policy
+
+See what sessions are allowed:
+
+```
+revokd policy
+```
+
+With no file, a session may read and write the repo it is in: code, pull requests, and issues. To change that, write `~/.revokd/policy.toml`.
+
 ## Log
 
 See what a session was granted, denied, or had taken away:
