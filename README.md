@@ -1,3 +1,5 @@
+<img src="logo/logo-128.png" width="64" height="64" alt="revokd" />
+
 # revokd
 
 revokd.dev
