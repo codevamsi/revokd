@@ -32,8 +32,10 @@ func TestInstallHooksKeepsExistingCommands(t *testing.T) {
 		"/usr/bin/beacon pre-tool",
 		"/usr/bin/beacon stop",
 		"'/opt/revokd' hook cursor pre-tool",
+		"'/opt/revokd' hook cursor read-file",
 		"'/opt/revokd' hook cursor stop",
 		"'/opt/revokd' hook cursor session-end",
+		`"failClosed": true`,
 		`"timeout": 30`,
 	} {
 		if !strings.Contains(text, want) {

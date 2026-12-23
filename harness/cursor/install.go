@@ -39,8 +39,13 @@ func InstallHooks(path, binary string) error {
 		doc["hooks"] = hooks
 	}
 	add(hooks, "preToolUse", map[string]any{
-		"command": quoteCommand(binary) + " hook cursor pre-tool",
-		"matcher": "Shell",
+		"command":    quoteCommand(binary) + " hook cursor pre-tool",
+		"matcher":    "Shell",
+		"failClosed": true,
+	})
+	add(hooks, "beforeReadFile", map[string]any{
+		"command":    quoteCommand(binary) + " hook cursor read-file",
+		"failClosed": true,
 	})
 	add(hooks, "stop", map[string]any{"command": quoteCommand(binary) + " hook cursor stop"})
 	add(hooks, "sessionEnd", map[string]any{"command": quoteCommand(binary) + " hook cursor session-end"})
@@ -73,6 +78,10 @@ func add(hooks map[string]any, event string, entry map[string]any) {
 	for _, item := range list {
 		existing, _ := item.(map[string]any)
 		if existing["command"] == entry["command"] {
+			if v, ok := entry["failClosed"]; ok {
+				existing["failClosed"] = v
+			}
+			hooks[event] = list
 			return
 		}
 	}

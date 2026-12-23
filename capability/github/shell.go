@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/codevamsi/revokd/capability"
@@ -48,6 +49,9 @@ func (g *GitHub) ShellEnv(held []capability.Held, self string) string {
   export GIT_CONFIG_GLOBAL=$(%s git-shadow global)
 fi
 `, quote(self), quote(self))
+	// Every command, so a shell that was shadowed before gh-shadow existed still
+	// gets a config dir the cage can read.
+	fmt.Fprintf(&b, "export GH_CONFIG_DIR=$(%s gh-shadow)\n", quote(self))
 	fmt.Fprintf(&b, "export GIT_CONFIG_COUNT=$((REVOKD_GIT_BASE+%d))\n", len(config))
 	for i, kv := range config {
 		fmt.Fprintf(&b, "export \"GIT_CONFIG_KEY_$((REVOKD_GIT_BASE+%d))\"=%s \"GIT_CONFIG_VALUE_$((REVOKD_GIT_BASE+%d))\"=%s\n",
@@ -100,6 +104,52 @@ func GitShadow(scope string) (string, error) {
 	}
 	dst.Close()
 	return dst.Name(), nil
+}
+
+// GHShadow copies the user's gh config to a temp dir with tokens removed, and
+// prints the copy's path. gh still starts, and cannot fall back to a saved token.
+func GHShadow() (string, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	dst, err := os.MkdirTemp("", "revokd-ghconfig-")
+	if err != nil {
+		return "", err
+	}
+	src := filepath.Join(home, ".config", "gh")
+	for _, name := range []string{"config.yml", "hosts.yml"} {
+		data, err := os.ReadFile(filepath.Join(src, name))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return "", err
+		}
+		if name == "hosts.yml" {
+			data = stripGHTokens(data)
+		}
+		if err := os.WriteFile(filepath.Join(dst, name), data, 0o600); err != nil {
+			return "", err
+		}
+	}
+	return dst, nil
+}
+
+func stripGHTokens(data []byte) []byte {
+	var b strings.Builder
+	for _, line := range strings.Split(string(data), "\n") {
+		key, _, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if ok {
+			switch strings.ToLower(key) {
+			case "oauth_token", "oauth_refresh_token", "token":
+				continue
+			}
+		}
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	return []byte(b.String())
 }
 
 // quote wraps s in single quotes for a POSIX shell.

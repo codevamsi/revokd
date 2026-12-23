@@ -109,6 +109,15 @@ func TestMain(m *testing.M) {
 		fmt.Println(path)
 		os.Exit(0)
 	}
+	if len(os.Args) > 1 && os.Args[1] == "gh-shadow" {
+		path, err := GHShadow()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(path)
+		os.Exit(0)
+	}
 	os.Exit(m.Run())
 }
 
@@ -202,5 +211,40 @@ echo "rewrite=$(git config --get-all url.https://github.com/.insteadOf | tr '\n'
 
 	if shadow := g.ShellEnv(nil, self); !strings.Contains(shadow, "GH_TOKEN='"+noGrant+"'") {
 		t.Errorf("with no grants gh must get the placeholder, got:\n%s", shadow)
+	}
+	if shadow := g.ShellEnv(nil, self); !strings.Contains(shadow, "gh-shadow") {
+		t.Errorf("the snippet must point gh at a shadowed config, got:\n%s", shadow)
+	}
+}
+
+func TestGHShadowStripsTokens(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".config", "gh")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yml"), []byte("git_protocol: https\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	secret := "gho_this_must_never_appear_in_the_shadow_copy"
+	hosts := "github.com:\n    user: pat\n    oauth_token: " + secret + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "hosts.yml"), []byte(hosts), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	copy, err := GHShadow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(copy)
+	got, err := os.ReadFile(filepath.Join(copy, "hosts.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(got), secret) || strings.Contains(string(got), "oauth_token") {
+		t.Fatalf("shadowed hosts.yml still has a token:\n%s", got)
+	}
+	if !strings.Contains(string(got), "user: pat") {
+		t.Fatalf("shadowed hosts.yml lost the user:\n%s", got)
 	}
 }
